@@ -8,11 +8,12 @@ module.exports = async (req, res) => {
     return res.status(200).send('Telegram AI Bot (Files & Office Ready) is running!');
   }
 
-  const BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN;
-  const GEMINI_KEY = process.env.GEMINI_API_KEY;
-  const SYSTEM_PROMPT =
+  const BOT_TOKEN = (process.env.TELEGRAM_BOT_TOKEN || '').trim();
+  const GEMINI_KEY = (process.env.GEMINI_API_KEY || '').trim();
+  const SYSTEM_PROMPT = (
     process.env.SYSTEM_PROMPT ||
-    'أنت مساعد ذكي وفطن وسريع البديهة، خبير في برامج أوفيس والملفات، ترد بالعربية بوضوح ودقة وإيجاز.';
+    'أنت مساعد ذكي وفطن وسريع البديهة، خبير في برامج أوفيس والملفات، ترد بالعربية بوضوح ودقة وإيجاز.'
+  ).trim();
 
   if (!BOT_TOKEN || !GEMINI_KEY) {
     console.error('Missing TELEGRAM_BOT_TOKEN or GEMINI_API_KEY');
@@ -66,7 +67,12 @@ module.exports = async (req, res) => {
     } else if (msg.voice || msg.audio) {
       const media = msg.voice || msg.audio;
       if (media.file_size && media.file_size > MAX_FILE_BYTES) {
-        await sendTelegramMessage(BOT_TOKEN, chatId, 'حجم الملف الصوتي كبير (الحد الأقصى 15 ميجابايت).', businessConnectionId);
+        await sendTelegramMessage(
+          BOT_TOKEN,
+          chatId,
+          'حجم الملف الصوتي كبير (الحد الأقصى 15 ميجابايت).',
+          businessConnectionId
+        );
         return res.status(200).send('OK');
       }
       const buffer = await downloadTelegramFile(BOT_TOKEN, media.file_id);
@@ -82,7 +88,12 @@ module.exports = async (req, res) => {
     } else if (msg.document) {
       const doc = msg.document;
       if (doc.file_size && doc.file_size > MAX_FILE_BYTES) {
-        await sendTelegramMessage(BOT_TOKEN, chatId, 'حجم الملف يتجاوز الحد المسموح (15 ميجابايت). يرجى تقليل حجمه وإرساله مجدداً.', businessConnectionId);
+        await sendTelegramMessage(
+          BOT_TOKEN,
+          chatId,
+          'حجم الملف يتجاوز الحد المسموح (15 ميجابايت). يرجى تقليل حجمه وإرساله مجدداً.',
+          businessConnectionId
+        );
         return res.status(200).send('OK');
       }
 
@@ -149,22 +160,10 @@ module.exports = async (req, res) => {
       parts.push({ text: userPrompt });
     }
 
-    const geminiRes = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${GEMINI_KEY}`,
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          system_instruction: { parts: [{ text: SYSTEM_PROMPT }] },
-          contents: [{ role: 'user', parts }]
-        })
-      }
-    );
-
-    const geminiData = await geminiRes.json();
-    const replyText =
-      geminiData?.candidates?.[0]?.content?.parts?.[0]?.text ||
-      'عذراً، لم أتمكن من معالجة الطلب حالياً. تأكد من سلامة الملف وحاول مجدداً.';
+    const result = await callGemini(GEMINI_KEY, SYSTEM_PROMPT, parts);
+    const replyText = result.ok
+      ? result.text
+      : `عذراً، تعذر الاتصال بـ Gemini حالياً.\nالسبب: ${result.error}`;
 
     await sendTelegramMessage(BOT_TOKEN, chatId, replyText, businessConnectionId);
   } catch (error) {
@@ -173,6 +172,102 @@ module.exports = async (req, res) => {
 
   return res.status(200).send('OK');
 };
+
+async function callGemini(apiKey, systemPrompt, parts) {
+  let lastError = 'Unknown error';
+
+  // 1) المحاولة الأساسية: Interactions API مع الهيدر x-goog-api-key (المطابقة تماماً لمفتاح AQ.)
+  try {
+    let input;
+    if (parts.length === 1 && parts[0].text) {
+      input = parts[0].text;
+    } else {
+      input = parts.map((p) => {
+        if (p.text) return { type: 'text', text: p.text };
+        const mime = p.inline_data?.mime_type || 'application/octet-stream';
+        const mediaType = mime.startsWith('image/')
+          ? 'image'
+          : mime.startsWith('audio/')
+          ? 'audio'
+          : 'document';
+        return {
+          type: mediaType,
+          data: p.inline_data.data,
+          mime_type: mime
+        };
+      });
+    }
+
+    const res = await fetch('https://generativelanguage.googleapis.com/v1beta/interactions', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-goog-api-key': apiKey
+      },
+      body: JSON.stringify({
+        model: 'gemini-4-hydrogen',
+        system_instruction: systemPrompt,
+        input
+      })
+    });
+
+    const data = await res.json().catch(() => ({}));
+    if (res.ok) {
+      let text = '';
+      if (Array.isArray(data.outputs)) {
+        text = data.outputs
+          .map((o) => (typeof o === 'string' ? o : o?.text || ''))
+          .filter(Boolean)
+          .join('\n')
+          .trim();
+      } else if (typeof data.output === 'string') {
+        text = data.output.trim();
+      } else if (data.output?.text) {
+        text = data.output.text.trim();
+      }
+      if (text) return { ok: true, text };
+    }
+
+    lastError = `${res.status} - ${data?.error?.message || 'Interactions failed'}`.slice(0, 180);
+  } catch (err) {
+    lastError = err.message || 'Network error';
+  }
+
+  // 2) المحاولة الاحتياطية: generateContent مع الهيدر x-goog-api-key
+  for (const model of ['gemini-4-hydrogen', 'gemini-2.5-flash']) {
+    try {
+      const res = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-goog-api-key': apiKey
+          },
+          body: JSON.stringify({
+            system_instruction: { parts: [{ text: systemPrompt }] },
+            contents: [{ role: 'user', parts }]
+          })
+        }
+      );
+
+      const data = await res.json().catch(() => ({}));
+      if (res.ok) {
+        const text = (data?.candidates?.[0]?.content?.parts || [])
+          .map((p) => p.text || '')
+          .join('')
+          .trim();
+        if (text) return { ok: true, text };
+      }
+
+      lastError = `${res.status} - ${data?.error?.message || 'generateContent failed'}`.slice(0, 180);
+    } catch (err) {
+      lastError = err.message || 'Network error';
+    }
+  }
+
+  return { ok: false, error: lastError };
+}
 
 async function downloadTelegramFile(token, fileId) {
   const infoRes = await fetch(`https://api.telegram.org/bot${token}/getFile?file_id=${fileId}`);
