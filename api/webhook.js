@@ -1,7 +1,7 @@
 const zlib = require('zlib');
 
 const MAX_FILE_BYTES = 15 * 1024 * 1024; // 15MB
-const MAX_TEXT_CHARS = 120000;
+const MAX_TEXT_CHARS = 60000;
 
 module.exports = async (req, res) => {
   if (req.method !== 'POST') {
@@ -163,7 +163,7 @@ module.exports = async (req, res) => {
     const result = await callGemini(GEMINI_KEY, SYSTEM_PROMPT, parts);
     const replyText = result.ok
       ? result.text
-      : `عذراً، تعذر الاتصال بـ Gemini حالياً.\nالسبب: ${result.error}`;
+      : `عذراً، تعذر الاتصال بـ Gemini حالياً.\nالسبب:\n${result.error}`;
 
     await sendTelegramMessage(BOT_TOKEN, chatId, replyText, businessConnectionId);
   } catch (error) {
@@ -174,15 +174,12 @@ module.exports = async (req, res) => {
 };
 
 async function callGemini(apiKey, systemPrompt, parts) {
-  let lastError = 'Unknown error';
+  const errors = [];
 
-  // 1) المحاولة الأساسية: Interactions API مع الهيدر x-goog-api-key (المطابقة تماماً لمفتاح AQ.)
-  try {
-    let input;
-    if (parts.length === 1 && parts[0].text) {
-      input = parts[0].text;
-    } else {
-      input = parts.map((p) => {
+  const isSingleText = parts.length === 1 && parts[0].text;
+  const interactionInput = isSingleText
+    ? parts[0].text
+    : parts.map((p) => {
         if (p.text) return { type: 'text', text: p.text };
         const mime = p.inline_data?.mime_type || 'application/octet-stream';
         const mediaType = mime.startsWith('image/')
@@ -196,8 +193,9 @@ async function callGemini(apiKey, systemPrompt, parts) {
           mime_type: mime
         };
       });
-    }
 
+  // 1) المحاولة الأساسية: Interactions API مع gemini-4-hydrogen
+  try {
     const res = await fetch('https://generativelanguage.googleapis.com/v1beta/interactions', {
       method: 'POST',
       headers: {
@@ -207,7 +205,7 @@ async function callGemini(apiKey, systemPrompt, parts) {
       body: JSON.stringify({
         model: 'gemini-4-hydrogen',
         system_instruction: systemPrompt,
-        input
+        input: interactionInput
       })
     });
 
@@ -216,6 +214,7 @@ async function callGemini(apiKey, systemPrompt, parts) {
       let text = '';
       if (Array.isArray(data.outputs)) {
         text = data.outputs
+          .filter((o) => !o || o.type !== 'thought')
           .map((o) => (typeof o === 'string' ? o : o?.text || ''))
           .filter(Boolean)
           .join('\n')
@@ -228,45 +227,110 @@ async function callGemini(apiKey, systemPrompt, parts) {
       if (text) return { ok: true, text };
     }
 
-    lastError = `${res.status} - ${data?.error?.message || 'Interactions failed'}`.slice(0, 180);
+    errors.push(`gemini-4-hydrogen: ${res.status} - ${data?.error?.message || 'empty'}`.slice(0, 140));
   } catch (err) {
-    lastError = err.message || 'Network error';
+    errors.push(`gemini-4-hydrogen: ${err.message || 'Network error'}`.slice(0, 140));
   }
 
-  // 2) المحاولة الاحتياطية: generateContent مع الهيدر x-goog-api-key
-  for (const model of ['gemini-4-hydrogen', 'gemini-2.5-flash']) {
-    try {
-      const res = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,
-        {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'x-goog-api-key': apiKey
-          },
-          body: JSON.stringify({
-            system_instruction: { parts: [{ text: systemPrompt }] },
-            contents: [{ role: 'user', parts }]
-          })
-        }
-      );
-
-      const data = await res.json().catch(() => ({}));
-      if (res.ok) {
-        const text = (data?.candidates?.[0]?.content?.parts || [])
-          .map((p) => p.text || '')
-          .join('')
-          .trim();
-        if (text) return { ok: true, text };
+  // 2) المحاولة الاحتياطية الأولى: generateContent مع gemini-3.5-flash-lite
+  try {
+    const res = await fetch(
+      'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent',
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': apiKey
+        },
+        body: JSON.stringify({
+          system_instruction: { parts: [{ text: systemPrompt }] },
+          contents: [{ role: 'user', parts }]
+        })
       }
+    );
 
-      lastError = `${res.status} - ${data?.error?.message || 'generateContent failed'}`.slice(0, 180);
-    } catch (err) {
-      lastError = err.message || 'Network error';
+    const data = await res.json().catch(() => ({}));
+    if (res.ok) {
+      const text = (data?.candidates?.[0]?.content?.parts || [])
+        .filter((p) => !p.thought)
+        .map((p) => p.text || '')
+        .join('')
+        .trim();
+      if (text) return { ok: true, text };
     }
+
+    errors.push(`gemini-3.5-flash-lite: ${res.status} - ${data?.error?.message || 'empty'}`.slice(0, 140));
+  } catch (err) {
+    errors.push(`gemini-3.5-flash-lite: ${err.message || 'Network error'}`.slice(0, 140));
   }
 
-  return { ok: false, error: lastError };
+  // 3) المحاولة الاحتياطية الثانية: Interactions API مع gemini-3.5-flash-lite
+  try {
+    const res = await fetch('https://generativelanguage.googleapis.com/v1beta/interactions', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-goog-api-key': apiKey
+      },
+      body: JSON.stringify({
+        model: 'gemini-3.5-flash-lite',
+        system_instruction: systemPrompt,
+        input: interactionInput
+      })
+    });
+
+    const data = await res.json().catch(() => ({}));
+    if (res.ok) {
+      let text = '';
+      if (Array.isArray(data.outputs)) {
+        text = data.outputs
+          .filter((o) => !o || o.type !== 'thought')
+          .map((o) => (typeof o === 'string' ? o : o?.text || ''))
+          .filter(Boolean)
+          .join('\n')
+          .trim();
+      } else if (typeof data.output === 'string') {
+        text = data.output.trim();
+      } else if (data.output?.text) {
+        text = data.output.text.trim();
+      }
+      if (text) return { ok: true, text };
+    }
+
+    errors.push(`flash-lite (interactions): ${res.status} - ${data?.error?.message || 'empty'}`.slice(0, 140));
+  } catch (err) {
+    errors.push(`flash-lite (interactions): ${err.message || 'Network error'}`.slice(0, 140));
+  }
+
+  return { ok: false, error: errors.join('\n') };
+}
+
+function markdownToTelegramHtml(text) {
+  const placeholders = [];
+  let html = (text || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+
+  html = html.replace(/```(?:\w+)?\n?([\s\S]*?)```/g, (_, code) => {
+    const idx = placeholders.length;
+    placeholders.push(`<pre>${code.trim()}</pre>`);
+    return `@@CODEBLOCK${idx}@@`;
+  });
+
+  html = html.replace(/`([^`\n]+)`/g, (_, code) => {
+    const idx = placeholders.length;
+    placeholders.push(`<code>${code}</code>`);
+    return `@@CODEBLOCK${idx}@@`;
+  });
+
+  html = html
+    .replace(/^#{1,6}\s+(.+)$/gm, '<b>$1</b>')
+    .replace(/\*\*([\s\S]+?)\*\*/g, '<b>$1</b>')
+    .replace(/^---$/gm, '──────────');
+
+  html = html.replace(/@@CODEBLOCK(\d+)@@/g, (_, i) => placeholders[Number(i)]);
+  return html;
 }
 
 async function downloadTelegramFile(token, fileId) {
@@ -293,7 +357,7 @@ async function sendTypingAction(token, chatId, businessConnectionId) {
 }
 
 async function sendTelegramMessage(token, chatId, text, businessConnectionId) {
-  const MAX_LEN = 4000;
+  const MAX_LEN = 3800;
   const chunks = [];
   let remaining = text || '';
 
@@ -306,14 +370,28 @@ async function sendTelegramMessage(token, chatId, text, businessConnectionId) {
   if (remaining.length > 0) chunks.push(remaining);
 
   for (const chunk of chunks) {
-    const payload = { chat_id: chatId, text: chunk };
-    if (businessConnectionId) payload.business_connection_id = businessConnectionId;
+    const htmlPayload = {
+      chat_id: chatId,
+      text: markdownToTelegramHtml(chunk),
+      parse_mode: 'HTML'
+    };
+    if (businessConnectionId) htmlPayload.business_connection_id = businessConnectionId;
 
-    await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+    const res = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload)
+      body: JSON.stringify(htmlPayload)
     });
+
+    if (!res.ok) {
+      const plainPayload = { chat_id: chatId, text: chunk };
+      if (businessConnectionId) plainPayload.business_connection_id = businessConnectionId;
+      await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(plainPayload)
+      });
+    }
   }
 }
 
@@ -497,5 +575,4 @@ function extractPptxText(buf) {
     }
   }
 
-  return output.join('\n\n').slice(0, MAX_TEXT_CHARS) || 'العرض لا يحتوي على نصوص مقروءة.';
-}
+  return output.join('\n\n').slice(0, M
